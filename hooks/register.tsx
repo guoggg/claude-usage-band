@@ -33,9 +33,11 @@ const CRITICAL_PCT = 90
 const tone = (pct: number): Color | undefined =>
   pct >= CRITICAL_PCT ? 'error' : pct >= WARN_PCT ? 'warning' : undefined
 
-const usd = (n: number) => `$${n.toFixed(2)}`
+const wholeUsd = (n: number) => `$${Math.round(n)}`
 // A limit window's spend, beside its percentage: one decimal below $100.
-const windowUsd = (n: number) => (n < 100 ? `$${n.toFixed(1)}` : `$${Math.round(n)}`)
+const windowUsd = (n: number) => (n < 100 ? `$${n.toFixed(1)}` : wholeUsd(n))
+// What the whole window would cost at the rate so far; none before 1% is used.
+const windowTotal = (spent: number, pct: number) => (pct > 0 ? windowUsd((spent / pct) * 100) : undefined)
 
 // The context percentage is measured against the auto-compact window, as
 // /context and the session rail do, not the model's full window. The window
@@ -76,8 +78,9 @@ async function measure($: EngineInterface, e: Pick<SessionMeasureInput, 'context
 }
 
 // Day, five-hour-window, billing-week and month cost come from
-// scripts/scan.py, which prices every transcript under ~/.claude/projects; at
-// most one scan at a time, spaced by MIN_GAP_MS unless a limit window moved.
+// scripts/scan.py, which prices the transcripts under ~/.claude/projects (only
+// those billed to this session's account, when an accounts file splits them);
+// at most one scan at a time, spaced by MIN_GAP_MS unless a limit window moved.
 const MIN_GAP_MS = 60_000
 const PERIOD_MS = 5 * 60_000
 const FIVE_MS = 5 * 3_600_000
@@ -85,6 +88,21 @@ const WEEK_MS = 7 * 86_400_000
 let scanning = false
 let lastScan = 0
 let lastWindows = ''
+// This session's id and account, asked once: scan.py records them in its
+// ledger and counts only responses billed to the account. Undefined where
+// identity is refused or there is no claude.ai login: it falls back to the
+// entrypoint.
+let who: { session: string; account?: string } | undefined
+
+async function whoAmI($: EngineInterface) {
+  try {
+    const session = await $.session.id()
+    if (who?.session !== session) who = { session, account: (await $.session.identity()).accountId }
+  } catch (err) {
+    $.ui.log(`usage-band: no identity: ${String(err)}`, { to: 'debug' })
+  }
+  return who
+}
 
 // Each window starts its length before its reset: the limits' own windows,
 // not calendar periods.
@@ -105,7 +123,12 @@ async function scan($: EngineInterface, force = false) {
   lastWindows = windows
   try {
     const script = `${$.plugin.root}/scripts/scan.py`
+    // Count only this session's account (scan.py's ledger), else its side.
+    const entrypoint = await $.env.get('CLAUDE_CODE_ENTRYPOINT')
+    const me = await whoAmI($)
     const args = [
+      ...(me?.account ? ['--session', me.session, '--account', me.account] : []),
+      ...(entrypoint ? ['--entrypoint', entrypoint] : []),
       ...(week === undefined ? [] : ['--week-start', String(week / 1000)]),
       ...(five === undefined ? [] : ['--five-start', String(five / 1000)]),
     ]
@@ -162,7 +185,7 @@ export const register: Register = on => {
             {g.value}
           </Text>
           {g.spend ? <Text dimColor> {g.spend}</Text> : null}
-          <Text dimColor> {g.label}</Text>
+          <Text dimColor> {g.ringLabel || g.label}</Text>
         </Text>
       ))
       return (
@@ -208,10 +231,11 @@ export const register: Register = on => {
 
 type Glyph = 'ctx' | 'five' | 'week' | 'spark' | 'cost'
 
-// ringLabel: the desktop's label where the ring already names the window
-// (5 for the five-hour, w for the seven-day), leaving the countdown alone.
-// spend: the limit window's cost, drawn dim between the percentage and the
-// countdown.
+// ringLabel: the countdown alone, for the five-hour and seven-day windows: the
+// desktop's ring names the window (5, w), and the terminal's countdown tells
+// them apart (it falls back to label when there is no countdown).
+// spend: the limit window's cost and, after a slash, its estimate for the whole
+// window; drawn dim between the percentage and the countdown.
 type Segment = {
   glyph: Glyph
   pct?: number
@@ -233,12 +257,15 @@ function segments(s: Snap, p: Spend | null, t: number): Segment[] {
     const label = countdown ? `${l.label} · ${countdown}` : l.label
     const ringLabel = glyph === 'spark' ? undefined : countdown
     const cost = glyph === 'five' ? p?.five : glyph === 'week' ? p?.week : undefined
-    const spend = cost === null || cost === undefined ? undefined : windowUsd(cost)
+    const spend =
+      cost === null || cost === undefined
+        ? undefined
+        : [windowUsd(cost), windowTotal(cost, l.pct)].filter(Boolean).join('/')
     out.push({ glyph, pct: l.pct, value: `${l.pct}%`, spend, label, ringLabel, color: tone(l.pct) })
   }
   if (p) {
     const mark = p.unpriced.length ? '*' : ''
-    out.push({ glyph: 'cost', value: `${usd(p.day)}/D`, label: `· $${Math.round(p.month)}/M${mark}` })
+    out.push({ glyph: 'cost', value: `${wholeUsd(p.day)}/D`, label: `· ${wholeUsd(p.month)}/M${mark}` })
   }
   return out
 }

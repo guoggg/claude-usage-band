@@ -31,6 +31,7 @@ const usage = (usd: number) => ({
 test('one line: context against the compact window, windows with their spend, day and month cost', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   mock.store(on)
+  mock.env(on, { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })
   const runs: string[][] = []
   on('process.run', (_, e) => {
     runs.push([...e.argv])
@@ -44,6 +45,8 @@ test('one line: context against the compact window, windows with their spend, da
   }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('session.id', () => ({ value: 'sess-1' }))
+  on('session.identity', () => ({ value: { kind: 'claude.ai', accountId: 'acct-1' } }))
 
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await $.session.measure({ ...usage(3.5), changed: ['cost'] })
@@ -51,16 +54,16 @@ test('one line: context against the compact window, windows with their spend, da
 
   const term = await $.ui.mount({ ...BAND, surface: 'terminal' })
   const line = await term.find({ type: 'Text', text: /ctx/ })
-  expect(line?.text).toBe('◑ 50% ctx · ○ 3% $8.4 5h · 4h22m · ◔ 25% $128 7d · 4d17h · $12.50/D · $300/M')
+  expect(line?.text).toBe('◑ 50% ctx · ○ 3% $8.4/$281 4h22m · ◔ 25% $128/$514 4d17h · $13/D · $300/M')
   await term.unmount()
 
   const desk = await $.ui.mount({ ...BAND, surface: 'desktop' })
   expect((await desk.find({ type: 'Text', text: /4h22m/ }))?.text).toBe('4h22m')
   expect((await desk.find({ type: 'Text', text: /4d17h/ }))?.text).toBe('4d17h')
-  expect((await desk.find({ type: 'Text', text: /\/D$/ }))?.text).toBe('$12.50/D')
+  expect((await desk.find({ type: 'Text', text: /\/D$/ }))?.text).toBe('$13/D')
   expect((await desk.find({ type: 'Text', text: /\/M/ }))?.text).toBe('· $300/M')
-  expect((await desk.find({ type: 'Text', text: '$8.4' }))?.props.dimColor).toBe(true)
-  expect(await desk.find({ type: 'Text', text: '$128' })).toBeTruthy()
+  expect((await desk.find({ type: 'Text', text: '$8.4/$281' }))?.props.dimColor).toBe(true)
+  expect(await desk.find({ type: 'Text', text: '$128/$514' })).toBeTruthy()
   expect(await desk.find({ type: 'Text', text: /\/W/ })).toBeFalsy()
   expect(await desk.find({ type: 'Svg' })).toBeTruthy()
   await desk.unmount()
@@ -68,6 +71,9 @@ test('one line: context against the compact window, windows with their spend, da
   // Each window starts its length before its reset.
   const weekStart = (NOW + 113 * HOUR - 7 * 24 * HOUR) / 1000
   const fiveStart = (NOW + 4 * HOUR + 22 * 60_000 - 5 * HOUR) / 1000
+  // Only this session's account is priced, its side the fallback.
+  expect(runs[0]?.slice(-10, -6)).toEqual(['--session', 'sess-1', '--account', 'acct-1'])
+  expect(runs[0]?.slice(-6, -4)).toEqual(['--entrypoint', 'claude-desktop'])
   expect(runs[0]?.slice(-4)).toEqual(['--week-start', String(weekStart), '--five-start', String(fiveStart)])
 })
 

@@ -1,6 +1,6 @@
 {
   "name": "usage-band",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "One-line band above the prompt: context fill, rate-limit windows with in-window cost, day/month cost",
   "types": "./types/index.d.ts"
 }

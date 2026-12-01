@@ -2,13 +2,32 @@
 limit window, the billing week and this month.
 
 Usage: scan.py [--week-start EPOCH_SECONDS] [--five-start EPOCH_SECONDS]
+              [--entrypoint NAME]
 
 Reads every *.jsonl under <config>/projects modified since the earliest of the
 local month start and the given window starts (the seven-day and five-hour
 limit windows' starts, not calendar periods), prices each unique assistant
 response from its usage block, and prints {"day": usd, "five": usd | null,
-"week": usd | null, "month": usd, "unpriced": [model, ...]} as JSON; "five" and
-"week" are null without their flag. Local time.
+"week": usd | null, "month": usd, "unpriced": [model, ...], "group": dir | null}
+as JSON; "five" and "week" are null without their flag. Local time.
+
+Every response counts, unless ACCOUNTS_FILE exists. It is for several logins
+that share one projects folder (config dirs whose projects is a symlink), where
+a transcript does not say which account each response was billed to:
+
+  {"config_dirs": ["~/.claude", "~/.claude-work"], "app_dir": "~/.claude"}
+
+Then only responses billed to this session's account count. Each config dir is
+one account, so a response goes to the config dir its session ran under at that
+moment: every session leaves <config>/session-env/<session id> when it starts
+or resumes there, and that directory's birth time marks the switch. The desktop
+app's responses (by entrypoint) go to app_dir's account (default ~/.claude). A
+session found in no config dir goes to the one signed in as the account in its
+transcript's session-owner line, else to ~/.claude; that line names the account
+that created the session, even after a resume under another, so session-env
+comes first. --session and --account are accepted and ignored
+(`$.session.identity()` is denied to the band). "group" is the config dir
+counted, null when every response is.
 
 Per-file results are cached in <cache>/claude-usage-band/scan-cache.json:
 an unchanged file is not read, and a file that grew is read from where the
@@ -39,6 +58,88 @@ PRICES = [
     ("claude-haiku-5-5", (0.1, 0.5, 0.125, 0.2, 0.01)),
     ("claude-haiku-4", (1.0, 5.0, 1.25, 2.0, 0.1)),
 ]
+# Entrypoints of the desktop app's sessions; every other one is the CLI's.
+APP_ENTRYPOINTS = {"claude-desktop"}
+
+
+DEFAULT_DIR = "~/.claude"
+# Optional, outside the plugin so updates keep it (see the docstring).
+ACCOUNTS_FILE = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "claude-usage-band",
+    "accounts.json",
+)
+
+
+def real(d):
+    return os.path.realpath(os.path.expanduser(d))
+
+
+def load_layout():
+    """(config dirs, app dir) from ACCOUNTS_FILE, or None without one. A broken
+    file raises: counting everything instead would show a wrong cost."""
+    try:
+        with open(ACCOUNTS_FILE) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None
+    return {real(d) for d in data["config_dirs"]}, real(data.get("app_dir") or DEFAULT_DIR)
+
+
+def load_sessions(dirs):
+    """{session: [(birth time, config dir), ...] by time} from session-env."""
+    sessions = {}
+    for d in dirs:
+        env = os.path.join(d, "session-env")
+        try:
+            names = os.listdir(env)
+        except OSError:
+            continue
+        for sid in names:
+            try:
+                st = os.stat(os.path.join(env, sid))
+            except OSError:
+                continue
+            sessions.setdefault(sid, []).append((getattr(st, "st_birthtime", st.st_mtime), d))
+    for recs in sessions.values():
+        recs.sort()
+    return sessions
+
+
+def load_accounts(dirs, default_dir):
+    """{account uuid: config dir} of the logins; an account signed in under
+    several dirs goes to the default one."""
+    accounts = {}
+    for d in sorted(dirs, key=lambda d: d != default_dir):
+        # The default dir's config sits beside it: ~/.claude.json.
+        path = d + ".json" if d == default_dir else os.path.join(d, ".claude.json")
+        try:
+            with open(path) as f:
+                uuid = (json.load(f).get("oauthAccount") or {}).get("accountUuid")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if uuid:
+            accounts.setdefault(uuid, d)
+    return accounts
+
+
+def owner(sessions, sid, entrypoint, t, app_dir, default_dir, created_in=None):
+    """The config dir (account) a response at t in session sid was billed to:
+    the last dir the session started or resumed in by t, else its first. A
+    session in no session-env goes to created_in[sid], else default_dir."""
+    if entrypoint in APP_ENTRYPOINTS:
+        return app_dir
+    recs = sessions.get(sid)
+    if not recs:
+        return (created_in or {}).get(sid, default_dir)
+    key = recs[0][1]
+    for bt, d in recs:
+        if bt > t:
+            break
+        key = d
+    return key
+
+
 HAIKU_55_TIER = 100_000  # prompts above this bill at 5x on Haiku 5.5
 WEB_SEARCH_USD = 0.01
 
@@ -74,7 +175,7 @@ def cost(model, u):
     return usd + web * WEB_SEARCH_USD
 
 
-CACHE_VERSION = 2
+CACHE_VERSION = 5
 TAIL = 64  # bytes before the saved offset, checked to confirm a file only grew
 
 
@@ -87,6 +188,14 @@ def parse(fh, rec, since):
         if not line.endswith(b"\n"):
             break  # a line still being written: pick it up next time
         pos += len(line)
+        if line.startswith(b'{"type":"session-owner"'):
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            if o.get("sessionId") and o.get("accountUuid"):
+                rec["owners"][o["sessionId"]] = o["accountUuid"]
+            continue
         if b'"usage"' not in line or b'"assistant"' not in line:
             continue
         try:
@@ -119,10 +228,11 @@ def parse(fh, rec, since):
             if model not in rec["unpriced"]:
                 rec["unpriced"].append(model)
             continue
+        sid, ep = o.get("sessionId") or "", o.get("entrypoint") or ""
         if key is None:
-            rec["loose"].append([t, c])
+            rec["loose"].append([t, c, sid, ep])
         else:
-            best[key] = [out, t, c]
+            best[key] = [out, t, c, sid, ep]
     rec["offset"] = pos
     fh.seek(max(0, pos - TAIL))
     rec["tail"] = fh.read(pos - max(0, pos - TAIL)).hex()
@@ -157,10 +267,13 @@ def save_cache(path, header, since, files):
 
 
 def window_args(argv):
-    """{"--week-start": seconds, "--five-start": seconds}, each when given."""
+    """{"--week-start": seconds, "--five-start": seconds, "--entrypoint": name,
+    "--session": id, "--account": id}, each when given."""
     out = {}
     for flag, value in zip(argv[1::2], argv[2::2]):
-        if flag in ("--week-start", "--five-start"):
+        if flag in ("--entrypoint", "--session", "--account"):
+            out[flag] = value
+        elif flag in ("--week-start", "--five-start"):
             try:
                 out[flag] = float(value)
             except ValueError:
@@ -172,10 +285,23 @@ def main():
     args = window_args(sys.argv)
     week_start = args.get("--week-start")
     five_start = args.get("--five-start")
-    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-    root = os.path.join(base, "projects")
+    entrypoint = args.get("--entrypoint") or os.environ.get("CLAUDE_CODE_ENTRYPOINT")
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    base = config_dir or os.path.expanduser("~/.claude")
+    # Real path: logins whose projects is a symlink to the same folder share
+    # one cache instead of each rebuilding it under its own root.
+    root = os.path.realpath(os.path.join(base, "projects"))
     cache_dir = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
     cache_path = os.path.join(cache_dir, "claude-usage-band", "scan-cache.json")
+    layout = load_layout()
+    default_dir, app_dir, mine = real(DEFAULT_DIR), None, None
+    sessions, accounts = {}, {}
+    if layout:
+        config_dirs, app_dir = layout
+        dirs = sorted(config_dirs | {real(base)})
+        sessions = load_sessions(dirs)
+        accounts = load_accounts(dirs, default_dir)
+        mine = app_dir if entrypoint in APP_ENTRYPOINTS else real(base)
     now = time.localtime()
     today = time.strftime("%Y-%m-%d", now)
     month = today[:7]
@@ -210,7 +336,7 @@ def main():
             try:
                 with open(path, "rb") as fh:
                     if not (rec and grew_only(fh, rec, st.st_size)):
-                        rec = {"offset": 0, "best": {}, "loose": [], "unpriced": [], "tail": ""}
+                        rec = {"offset": 0, "best": {}, "loose": [], "unpriced": [], "owners": {}, "tail": ""}
                     parse(fh, rec, since)
             except OSError:
                 continue
@@ -226,16 +352,22 @@ def main():
     best = {}
     entries = []
     unpriced = set()
+    created_in = {}
     for rec in files.values():
+        for sid, uuid in rec["owners"].items():
+            if uuid in accounts:
+                created_in[sid] = accounts[uuid]
         unpriced.update(rec["unpriced"])
         entries.extend(rec["loose"])
-        for key, (out, t, c) in rec["best"].items():
+        for key, (out, t, c, sid, ep) in rec["best"].items():
             if key not in best or best[key][0] < out:
-                best[key] = (out, t, c)
-    entries.extend((t, c) for _, t, c in best.values())
+                best[key] = (out, t, c, sid, ep)
+    entries.extend((t, c, sid, ep) for _, t, c, sid, ep in best.values())
 
     day_usd = five_usd = week_usd = month_usd = 0.0
-    for t, c in entries:
+    for t, c, sid, ep in entries:
+        if layout and owner(sessions, sid, ep, t, app_dir, default_dir, created_in) != mine:
+            continue
         if t >= month_start:
             month_usd += c
         if t >= day_start:
@@ -251,6 +383,7 @@ def main():
         "week": None if week_start is None else round(week_usd, 4),
         "month": round(month_usd, 4),
         "unpriced": sorted(unpriced),
+        "group": mine,
     }
     json.dump(out, sys.stdout)
 
